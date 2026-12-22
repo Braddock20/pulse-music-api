@@ -1,37 +1,44 @@
-# Pulse Music API
+# Pulse Music API v1.1
 
-Fast, clean multi-source music API running on **Cloudflare Workers**.
+Fast multi-source music API on Cloudflare Workers.
 
 **Live:** https://pulse.talesapi.workers.dev
+
+## The important part
+
+Every search result now includes a **`streamUrl`** that points at *this* worker:
+
+```
+https://pulse.talesapi.workers.dev/stream?id=908604612
+```
+
+That URL returns pure `audio/mpeg` with Range support.  
+Put it straight into `<audio src="...">` — the browser never redirects to Deezer.
+
+```js
+const res = await fetch("https://pulse.talesapi.workers.dev/search?q=blinding+lights");
+const { tracks } = await res.json();
+const audio = new Audio(tracks[0].streamUrl);
+audio.play();   // plays the 30s preview immediately
+```
 
 ## Endpoints
 
 | Endpoint | Description |
 |----------|-------------|
-| `GET /health` | Liveness check |
-| `GET /search?q=&limit=` | Search tracks (Deezer primary, YT Music fallback) |
+| `GET /health` | Liveness |
+| `GET /search?q=&limit=` | Search (returns `streamUrl` on every track) |
 | `GET /suggest?q=` | Autocomplete |
-| `GET /trending?limit=` | Global charts |
-| `GET /track?id=` or `?q=` | Track details |
-| `GET /stream?id=` | Stream audio (Deezer 30s preview or YT full via edge) |
-| `GET /audio/{videoId}` | YouTube audio stream |
-| `GET /lyrics?title=&artist=` | Plain + synced lyrics (LRCLIB) |
-| `GET /proxy?url=` | CORS audio proxy |
+| `GET /trending?limit=` | Charts |
+| `GET /track?id=` | Track details + streamUrl |
+| `GET /stream?id=` | **Direct playable MP3** (30s Deezer preview) |
+| `GET /play?id=` | JSON with best streamUrl for a track |
+| `GET /audio/{videoId}` | Longer YouTube audio via edge relay |
+| `GET /lyrics?title=&artist=` | Lyrics |
 
-## Examples
+## Limits (honest)
 
-```bash
-curl "https://pulse.talesapi.workers.dev/search?q=blinding+lights&limit=5"
-curl "https://pulse.talesapi.workers.dev/trending"
-curl "https://pulse.talesapi.workers.dev/lyrics?title=Blinding+Lights&artist=The+Weeknd"
-curl "https://pulse.talesapi.workers.dev/stream?id=908604612"
-```
+- Full Deezer tracks require private ARL + decryption and violate ToS. We only use the official public 30-second previews.
+- For longer playback, match a YouTube videoId and call `/audio/{videoId}`.
 
-## Deploy
-
-```bash
-# Via Cloudflare API or Wrangler
-npx wrangler deploy
-```
-
-Single-file Worker (`worker.js`), no dependencies.
+Single-file Worker, zero dependencies.
