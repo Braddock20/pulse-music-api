@@ -28,12 +28,38 @@ export default {
       if (path === "/") return appPage();
       if (path === "/docs") return docs(url, rayvenBase);
       if (path === "/health") {
+        let rayvenReachable = false;
+        let rayvenError = null;
+        let rayvenHealth = null;
+        if (rayvenBase) {
+          try {
+            const ctrl = new AbortController();
+            const t = setTimeout(function () { ctrl.abort(); }, 8000);
+            const rr = await fetch(rayvenBase + "/health", {
+              headers: { "User-Agent": "PulseMusic/1.3.4", Accept: "application/json" },
+              signal: ctrl.signal,
+            });
+            clearTimeout(t);
+            rayvenReachable = rr.ok;
+            if (rr.ok) {
+              try { rayvenHealth = await rr.json(); } catch (_) {}
+            } else {
+              rayvenError = "HTTP " + rr.status;
+            }
+          } catch (e) {
+            rayvenError = String(e && e.message || e);
+          }
+        }
         return json({
           ok: true,
           service: "pulse",
-          version: "1.3.2",
+          version: "1.3.4",
           time: new Date().toISOString(),
           rayvenConfigured: !!rayvenBase,
+          rayvenBase: rayvenBase ? rayvenBase.replace(/^https?:\/\//, "") : null,
+          rayvenReachable: rayvenReachable,
+          rayvenError: rayvenError,
+          rayvenTelegram: rayvenHealth && rayvenHealth.telegram,
           note: "streamUrl = 30s preview on this worker. full tracks via /full when RAYVEN_BASE_URL is set.",
         });
       }
@@ -224,13 +250,13 @@ async function fetchRayvenSmartSearch(rayvenBase, q, limit) {
   const ask = Math.min(40, Math.max(limit * 2, 20));
   const u = rayvenBase + "/api/v1/search?q=" + encodeURIComponent(q)
     + "&limit=" + ask
-    + "&bots=1&mode=smart";
+    + "&bots=1&mode=smart&timeoutMs=9000";
   const ctrl = new AbortController();
   const timer = setTimeout(function () { ctrl.abort(); }, 20000);
   try {
     const r = await fetch(u, {
       headers: {
-        "User-Agent": "PulseMusic/1.3.1 (smart-search)",
+        "User-Agent": "PulseMusic/1.3.4 (smart-search)",
         Accept: "application/json",
       },
       signal: ctrl.signal,
