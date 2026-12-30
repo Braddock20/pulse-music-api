@@ -31,7 +31,7 @@ export default {
         return json({
           ok: true,
           service: "pulse",
-          version: "1.3.1",
+          version: "1.3.2",
           time: new Date().toISOString(),
           rayvenConfigured: !!rayvenBase,
           note: "streamUrl = 30s preview on this worker. full tracks via /full when RAYVEN_BASE_URL is set.",
@@ -226,7 +226,7 @@ async function fetchRayvenSmartSearch(rayvenBase, q, limit) {
     + "&limit=" + ask
     + "&bots=1&mode=smart";
   const ctrl = new AbortController();
-  const timer = setTimeout(function () { ctrl.abort(); }, 14000);
+  const timer = setTimeout(function () { ctrl.abort(); }, 20000);
   try {
     const r = await fetch(u, {
       headers: {
@@ -303,16 +303,15 @@ async function handleSearch(url, rayvenBase) {
     }
   }
 
-  // 3) Smart decision: are these actually about the query?
+    // 3) Smart decision: are these actually about the query?
+  // If weak, consult Rayven Telegram bots (same /search — no new endpoint).
   const weak = resultsAreWeak(catalog, q);
   let botTracks = [];
   let rayvenMeta = null;
 
   if (weak && rayvenBase) {
     strategy.botFallback = true;
-    strategy.reason = !catalog.length
-      ? "no-catalog-hits"
-      : "low-relevance-catalog";
+    strategy.reason = !catalog.length ? "no-catalog-hits" : "low-relevance-catalog";
     try {
       const rv = await fetchRayvenSmartSearch(rayvenBase, q, limit);
       rayvenMeta = {
@@ -320,11 +319,11 @@ async function handleSearch(url, rayvenBase) {
         deezerCount: rv && rv.deezerCount,
         botCount: rv && rv.botCount,
         topScore: rv && rv.topScore,
+        fallbackUsed: rv && rv.fallbackUsed,
       };
       const rows = (rv && (rv.results || rv.tracks)) || [];
       botTracks = rows
         .filter(function (t) {
-          // Prefer true telegram rows; keep weak deezer only if score is better later
           return (t.source === "telegram" || t.provider) && (t.title || t.artist);
         })
         .map(function (t) {
@@ -332,28 +331,8 @@ async function handleSearch(url, rayvenBase) {
           n.matchScore = scoreAgainstQuery(q, n.title, n.artist);
           return n;
         });
-      // Also take any high-scoring deezer rows Rayven returned that we somehow missed
-      rows.filter(function (t) {
-        return t.source === "deezer" || (!t.provider && t.id && /^\d+$/.test(String(t.id)));
-      }).forEach(function (t) {
-        const n = {
-          id: String(t.id),
-          title: t.title || "",
-          artist: t.artist || "",
-          album: t.album || "",
-          duration: t.duration || null,
-          durationText: formatDuration(t.duration),
-          thumbnail: t.cover || t.thumbnail || null,
-          preview: t.preview || null,
-          streamUrl: t.preview && origin ? origin + "/stream?id=" + t.id : null,
-          fullRetrieveUrl: rayvenBase && origin ? origin + "/full?id=" + encodeURIComponent(t.id) : null,
-          source: "deezer",
-          url: t.link || t.url || null,
-          streamable: !!t.preview,
-          matchScore: scoreAgainstQuery(q, t.title || "", t.artist || ""),
-        };
-        catalog.push(n);
-      });
+      // Prefer higher-scoring bot rows first
+      botTracks.sort(function (a, b) { return (b.matchScore || 0) - (a.matchScore || 0); });
     } catch (e) {
       console.error("Rayven smart search failed", String(e && e.message || e));
       strategy.reason = strategy.reason + "+rayven-unreachable";
@@ -364,7 +343,7 @@ async function handleSearch(url, rayvenBase) {
     strategy.reason = "catalog-strong";
   }
 
-  // 4) Merge + rank by score; reserve slots so bot hits always surface
+// 4) Merge + rank by score; reserve slots so bot hits always surface
   catalog.sort(function (a, b) { return (b.matchScore || 0) - (a.matchScore || 0); });
   botTracks.sort(function (a, b) { return (b.matchScore || 0) - (a.matchScore || 0); });
 
