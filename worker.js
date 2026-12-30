@@ -1,13 +1,14 @@
 /**
- * Pulse Music API v1.1 — Cloudflare Worker
- * Clean search + direct playable stream URLs (no Deezer redirects)
- * Preview streams are proxied as pure audio/mpeg with Range support.
- * Longer playback falls back to YouTube edge relays when available.
+ * Pulse Music API v1.2 — Cloudflare Worker
+ * Fast multi-source search + direct playable stream URLs (no Deezer redirects).
+ * 30s Deezer previews are proxied as pure audio/mpeg with Range support.
+ * Longer / full tracks: optional Rayven backend (Telegram full-audio) via RAYVEN_BASE_URL.
+ * Pulse and Rayven are loosely coupled — if Rayven is down, previews still work.
  */
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Range, Authorization",
   "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, X-Pulse-Source, X-Pulse-Duration",
   "Access-Control-Max-Age": "86400",
@@ -21,26 +22,29 @@ export default {
 
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
+    const rayvenBase = (env && env.RAYVEN_BASE_URL) ? String(env.RAYVEN_BASE_URL).replace(/\/+$/, "") : "";
 
     try {
-      if (path === "/" || path === "/docs") return docs(url);
+      if (path === "/" || path === "/docs") return docs(url, rayvenBase);
       if (path === "/health") {
         return json({
           ok: true,
           service: "pulse",
-          version: "1.1.0",
+          version: "1.2.0",
           time: new Date().toISOString(),
-          note: "streamUrl fields point at this worker — pure MP3, no Deezer redirects",
+          rayvenConfigured: !!rayvenBase,
+          note: "streamUrl = 30s preview on this worker. full tracks via /full when RAYVEN_BASE_URL is set.",
         });
       }
 
-      if (path === "/search") return handleSearch(url);
+      if (path === "/search") return handleSearch(url, rayvenBase);
       if (path === "/suggest") return handleSuggest(url);
-      if (path === "/trending") return handleTrending(url);
-      if (path === "/track") return handleTrack(url);
+      if (path === "/trending") return handleTrending(url, rayvenBase);
+      if (path === "/track") return handleTrack(url, rayvenBase);
       if (path === "/stream" || path.startsWith("/stream/")) return handleStream(url, request);
-      if (path === "/play" || path.startsWith("/play/")) return handlePlay(url, request);
+      if (path === "/play" || path.startsWith("/play/")) return handlePlay(url, request, rayvenBase);
       if (path === "/audio" || path.startsWith("/audio/")) return handleAudio(url, request);
+      if (path === "/full" || path.startsWith("/full/")) return handleFull(url, request, rayvenBase);
       if (path === "/lyrics") return handleLyrics(url);
       if (path === "/proxy") return handleProxy(url, request);
 
@@ -85,7 +89,7 @@ function formatDuration(sec) {
   return m + ":" + String(s).padStart(2, "0");
 }
 
-function normalizeDeezer(t, origin) {
+function normalizeDeezer(t, origin, rayvenBase) {
   if (!t) return null;
   const artist = (t.artist && t.artist.name) ? t.artist.name : (typeof t.artist === "string" ? t.artist : "");
   const album = (t.album && t.album.title) ? t.album.title : (typeof t.album === "string" ? t.album : "");
@@ -93,9 +97,15 @@ function normalizeDeezer(t, origin) {
   const id = String(t.id || "");
   const hasPreview = !!t.preview;
 
-  // The key upgrade: streamUrl always points at OUR worker so the browser never leaves to Deezer
+  // streamUrl always points at OUR worker so the browser never leaves to Deezer
   const streamUrl = hasPreview && origin
     ? origin + "/stream?id=" + id
+    : null;
+
+  // Optional full-track retrieval via Rayven (Telegram). Only present when configured.
+  // Client POSTs to /full or uses fullRetrieveUrl; Rayven does the long-running pull independently.
+  const fullRetrieveUrl = rayvenBase && origin
+    ? origin + "/full?id=" + encodeURIComponent(id)
     : null;
 
   return {
@@ -108,7 +118,8 @@ function normalizeDeezer(t, origin) {
     explicit: !!(t.explicit_lyrics || t.explicit),
     thumbnail: thumb,
     preview: t.preview || null,          // raw Deezer CDN (may work, but prefer streamUrl)
-    streamUrl,                           // <-- use this in <audio src="...">
+    streamUrl,                           // <-- use this in <audio src="..."> for 30s preview
+    fullRetrieveUrl,                     // start full-audio job on Rayven (null if not configured)
     source: "deezer",
     url: t.link || t.url || null,
     streamable: hasPreview,
@@ -117,7 +128,7 @@ function normalizeDeezer(t, origin) {
 
 /* ───────── SEARCH ───────── */
 
-async function handleSearch(url) {
+async function handleSearch(url, rayvenBase) {
   const q = (url.searchParams.get("q") || "").trim();
   const limit = Math.min(parseInt(url.searchParams.get("limit") || "20", 10) || 20, 50);
   if (!q) return json({ error: "Missing q" }, 400);
@@ -129,7 +140,7 @@ async function handleSearch(url) {
       "https://api.deezer.com/search?q=" + encodeURIComponent(q) + "&limit=" + limit
     );
     const tracks = (data.data || []).map(function (t) {
-      return normalizeDeezer(t, origin);
+      return normalizeDeezer(t, origin, rayvenBase);
     }).filter(Boolean);
 
     return json({
@@ -194,13 +205,13 @@ async function handleSuggest(url) {
 
 /* ───────── TRENDING ───────── */
 
-async function handleTrending(url) {
+async function handleTrending(url, rayvenBase) {
   const limit = Math.min(parseInt(url.searchParams.get("limit") || "25", 10) || 25, 50);
   const origin = url.origin;
   try {
     const data = await fetchJson("https://api.deezer.com/chart/0/tracks?limit=" + limit);
     const tracks = (data.data || []).map(function (t) {
-      return normalizeDeezer(t, origin);
+      return normalizeDeezer(t, origin, rayvenBase);
     }).filter(Boolean);
     return json({ ok: true, source: "deezer-charts", count: tracks.length, tracks });
   } catch (e) {
@@ -210,7 +221,7 @@ async function handleTrending(url) {
 
 /* ───────── TRACK DETAIL ───────── */
 
-async function handleTrack(url) {
+async function handleTrack(url, rayvenBase) {
   const id = url.searchParams.get("id");
   const q = url.searchParams.get("q");
   const origin = url.origin;
@@ -218,7 +229,7 @@ async function handleTrack(url) {
   if (id) {
     try {
       const t = await fetchJson("https://api.deezer.com/track/" + id);
-      return json({ ok: true, track: normalizeDeezer(t, origin) });
+      return json({ ok: true, track: normalizeDeezer(t, origin, rayvenBase) });
     } catch (e) {
       return json({ ok: false, error: e.message }, 404);
     }
@@ -226,7 +237,7 @@ async function handleTrack(url) {
   if (q) {
     const searchUrl = new URL(url);
     searchUrl.searchParams.set("limit", "1");
-    const res = await handleSearch(searchUrl);
+    const res = await handleSearch(searchUrl, rayvenBase);
     const body = await res.json();
     if (body.tracks && body.tracks[0]) return json({ ok: true, track: body.tracks[0] });
     return json({ ok: false, error: "Not found" }, 404);
@@ -301,7 +312,7 @@ async function handleStream(url, request) {
  * Prefer Deezer preview (fast, reliable). Optionally try YT match later.
  */
 
-async function handlePlay(url, request) {
+async function handlePlay(url, request, rayvenBase) {
   const id = url.searchParams.get("id");
   const q = url.searchParams.get("q");
   const origin = url.origin;
@@ -312,14 +323,14 @@ async function handlePlay(url, request) {
   if (id) {
     try {
       const t = await fetchJson("https://api.deezer.com/track/" + id);
-      track = normalizeDeezer(t, origin);
+      track = normalizeDeezer(t, origin, rayvenBase);
     } catch (e) {
       return json({ ok: false, error: e.message }, 404);
     }
   } else {
     const searchUrl = new URL(url);
     searchUrl.searchParams.set("limit", "1");
-    const res = await handleSearch(searchUrl);
+    const res = await handleSearch(searchUrl, rayvenBase);
     const body = await res.json();
     track = body.tracks && body.tracks[0];
   }
@@ -334,8 +345,9 @@ async function handlePlay(url, request) {
       streamUrl: track.streamUrl,
       // Raw preview (same audio, but external host)
       previewUrl: track.preview,
-      // For longer playback the client can call /audio/{ytVideoId} if it has one
-      type: "preview-30s",
+      // Full track via Rayven (Telegram) when configured — async job
+      fullRetrieveUrl: track.fullRetrieveUrl || null,
+      type: track.fullRetrieveUrl ? "preview-or-full" : "preview-30s",
       contentType: "audio/mpeg",
     },
   });
@@ -385,6 +397,130 @@ async function proxyYtAudio(videoId, request) {
     videoId,
     hint: "Use /stream?id=<deezerId> for the reliable 30s preview, or ensure yt-edge-api is healthy",
   }, 502);
+}
+
+/* ───────── FULL (Rayven full-audio bridge) ───────── */
+/**
+ * Starts a full-track retrieval on Rayven (Telegram music bots).
+ * Pulse only brokers the request — the long-running job lives entirely on Rayven.
+ * If RAYVEN_BASE_URL is unset or Rayven is unreachable, returns 503 without
+ * affecting preview / search endpoints.
+ *
+ * GET  /full?id=<deezerId>
+ * GET  /full?title=...&artist=...
+ * POST /full  JSON body: { id } or { track: { title, artist, id? } } or { q }
+ *
+ * Response includes Rayven job statusUrl + downloadUrl so the client polls
+ * Rayven directly (isolation: Rayven can restart without Pulse holding state).
+ */
+
+async function handleFull(url, request, rayvenBase) {
+  if (!rayvenBase) {
+    return json({
+      ok: false,
+      error: "Full tracks not configured",
+      hint: "Set RAYVEN_BASE_URL (e.g. https://your-rayven.onrender.com) on this Worker. Previews still work via /stream.",
+    }, 503);
+  }
+
+  let id = url.searchParams.get("id") || "";
+  let title = url.searchParams.get("title") || "";
+  let artist = url.searchParams.get("artist") || "";
+  let q = url.searchParams.get("q") || "";
+
+  if (request.method === "POST") {
+    try {
+      const body = await request.json();
+      if (body) {
+        id = id || String(body.id || body.trackId || (body.track && body.track.id) || "");
+        title = title || String((body.track && body.track.title) || body.title || "");
+        artist = artist || String((body.track && body.track.artist) || body.artist || "");
+        q = q || String(body.q || body.query || "");
+      }
+    } catch (_) { /* ignore bad JSON */ }
+  }
+
+  // Path form: /full/<id>
+  if (!id && url.pathname.includes("/full/")) {
+    id = url.pathname.split("/full/")[1] || "";
+    if (id) id = id.split("?")[0];
+  }
+
+  id = String(id || "").trim();
+  title = String(title || "").trim();
+  artist = String(artist || "").trim();
+  q = String(q || "").trim();
+
+  if (!id && !title && !q) {
+    return json({ error: "Provide id, title+artist, or q" }, 400);
+  }
+
+  // Build Rayven payload (Rayven accepts trackId, structured track, or query)
+  const payload = {};
+  if (id) {
+    payload.trackId = id;
+    // Also pass structured fields when we have them so Rayven can match better
+    if (title || artist) {
+      payload.track = { id: id, title: title || undefined, artist: artist || undefined };
+    }
+  } else if (title || artist) {
+    payload.track = { title: title || undefined, artist: artist || undefined };
+  } else {
+    payload.query = q;
+  }
+
+  try {
+    const res = await fetch(rayvenBase + "/api/v1/retrieve", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": "PulseMusic/1.2 (full-bridge)",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const textBody = await res.text();
+    let data;
+    try {
+      data = JSON.parse(textBody);
+    } catch {
+      return json({
+        ok: false,
+        error: "Rayven returned non-JSON",
+        status: res.status,
+        body: textBody.slice(0, 200),
+      }, 502);
+    }
+
+    if (!res.ok) {
+      return json({
+        ok: false,
+        error: data.error || data.message || "Rayven retrieve failed",
+        status: res.status,
+        rayven: data,
+      }, res.status >= 500 ? 502 : res.status);
+    }
+
+    // Pass through Rayven job URLs so the client talks to Rayven for status/download.
+    // This keeps the long-lived job state off the Worker and isolates failures.
+    return json({
+      ok: true,
+      source: "rayven",
+      jobId: data.id || data.jobId,
+      status: data.status || "queued",
+      statusUrl: data.statusUrl,
+      downloadUrl: data.downloadUrl,
+      track: data.track || payload.track || { id, title, artist },
+      note: "Poll statusUrl on Rayven. When completed, use downloadUrl for the full audio file. Pulse only started the job.",
+    });
+  } catch (e) {
+    return json({
+      ok: false,
+      error: "Rayven unreachable: " + (e.message || String(e)),
+      hint: "Pulse previews still work. Check RAYVEN_BASE_URL and that the Rayven service is up.",
+    }, 503);
+  }
 }
 
 /* ───────── LYRICS ───────── */
@@ -442,20 +578,21 @@ async function handleProxy(url, request) {
 
 /* ───────── DOCS ───────── */
 
-function docs(url) {
+function docs(url, rayvenBase) {
   const base = url.origin;
-  const body = `# Pulse Music API v1.1
+  const body = `# Pulse Music API v1.2
 
 Fast multi-source music API. Direct playable MP3 URLs — no Deezer redirects.
+Optional full-track retrieval via Rayven (Telegram) when RAYVEN_BASE_URL is set.
 
 ## Critical for players
 
 Every search/track result includes:
 
-  streamUrl  →  ${base}/stream?id=TRACK_ID
+  streamUrl        →  ${base}/stream?id=TRACK_ID   (30s preview, always available)
+  fullRetrieveUrl  →  ${base}/full?id=TRACK_ID     (full audio job via Rayven, if configured)
 
-Put that URL straight into <audio src="..."> or your player.
-It returns pure audio/mpeg with Range support. The browser never leaves this domain.
+Put streamUrl straight into <audio src="...">. Pure audio/mpeg with Range support.
 
 ## Endpoints
 
@@ -464,24 +601,43 @@ GET  /search?q=&limit=
 GET  /suggest?q=
 GET  /trending?limit=
 GET  /track?id=  or  /track?q=
-GET  /stream?id=          ← direct playable 30s MP3 (Deezer preview)
-GET  /play?id=            ← JSON with best streamUrl for a track
-GET  /audio/{videoId}     ← longer YouTube audio via edge relay
+GET  /stream?id=              ← direct playable 30s MP3 (Deezer preview)
+GET  /play?id=                ← JSON with best streamUrl (+ fullRetrieveUrl when set)
+GET  /audio/{videoId}         ← longer YouTube audio via edge relay
+GET|POST /full?id=            ← start full-audio job on Rayven (requires RAYVEN_BASE_URL)
 GET  /lyrics?title=&artist=
 GET  /proxy?url=
+
+## Full tracks (Rayven bridge)
+
+Rayven is a separate Node service that pulls full audio via Telegram music bots.
+Pulse only starts the job; the client polls Rayven's statusUrl / downloadUrl.
+If Rayven is down or not configured, Pulse search + 30s streams still work.
+
+  curl -X POST ${base}/full -H 'Content-Type: application/json' \
+    -d '{"track":{"title":"Wishing Well","artist":"Juice WRLD"}}'
+
+Rayven configured: ${rayvenBase ? "yes — " + rayvenBase : "no (set RAYVEN_BASE_URL secret on the Worker)"}
 
 ## Frontend example
 
 const res = await fetch("${base}/search?q=blinding+lights&limit=5");
 const { tracks } = await res.json();
-const audio = new Audio(tracks[0].streamUrl);  // plays immediately
+const audio = new Audio(tracks[0].streamUrl);  // 30s preview plays immediately
 audio.play();
+
+// Full track (async):
+if (tracks[0].fullRetrieveUrl) {
+  const job = await fetch(tracks[0].fullRetrieveUrl, { method: "POST" }).then(r => r.json());
+  // poll job.statusUrl until completed, then job.downloadUrl
+}
 
 ## Notes
 
 - Deezer full-track extraction requires private ARL + decryption and violates ToS.
-  We only use the official public 30-second previews (legal + reliable).
-- For longer playback, match a YouTube videoId and call /audio/{videoId}.
+  Official 30s previews are used for instant playback.
+- Full files come from Rayven's Telegram bot pipeline (env sessions only, no Neon).
+- Pulse and Rayven fail independently.
 - All responses include full CORS headers.
 `;
   return text(body, 200, { "Content-Type": "text/plain; charset=utf-8" });
