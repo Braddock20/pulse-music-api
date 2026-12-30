@@ -2,7 +2,8 @@
 
 Fast multi-source music API on Cloudflare Workers.
 
-**Live:** https://pulse.talesapi.workers.dev
+**Live:** https://pulse.talesapi.workers.dev  
+**Test UI:** open the root URL in a browser — Apple-style search, 30s play, and full-track job panel.
 
 ## What it does
 
