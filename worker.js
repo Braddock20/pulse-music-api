@@ -53,7 +53,7 @@ export default {
         return json({
           ok: true,
           service: "pulse",
-          version: "1.4.1",
+          version: "1.4.2",
           time: new Date().toISOString(),
           rayvenConfigured: !!rayvenBase,
           rayvenBase: rayvenBase ? rayvenBase.replace(/^https?:\/\//, "") : null,
@@ -293,11 +293,15 @@ async function handleSearch(url, rayvenBase) {
   const limit = Math.min(parseInt(url.searchParams.get("limit") || "20", 10) || 20, 50);
   if (!q) return json({ error: "Missing q" }, 400);
 
-  // Bots ONLY when the client explicitly asks (Search button), never on typeahead.
-  // /suggest = Deezer as-you-type. /search without bots=1 = catalog only.
-  // /search?bots=1 = catalog first, then Telegram if weak/empty.
-  const allowBots = ["1", "true", "yes"].includes(String(url.searchParams.get("bots") || url.searchParams.get("full") || "").toLowerCase())
-    || String(url.searchParams.get("mode") || "").toLowerCase() === "full";
+  // Default: bot fallback ON whenever Rayven is configured (works for any client app).
+  // Opt out:  /search?bots=0
+  // Typeahead must use /suggest (never hits bots).
+  // Explicit on: /search?bots=1 or mode=full (same as default when Rayven is set).
+  const botsParam = String(url.searchParams.get("bots") || url.searchParams.get("full") || "").toLowerCase();
+  const modeParam = String(url.searchParams.get("mode") || "").toLowerCase();
+  const botsOff = ["0", "false", "no", "off"].includes(botsParam);
+  const botsOn = ["1", "true", "yes"].includes(botsParam) || modeParam === "full";
+  const allowBots = !botsOff && (botsOn || !!rayvenBase);
 
   const origin = url.origin;
   const strategy = { catalog: null, botFallback: false, reason: null, allowBots: allowBots };
@@ -892,7 +896,7 @@ GET  /track?id=  or  /track?q=
 GET  /stream?id=              ← direct playable 30s MP3 (Deezer preview)
 GET  /play?id=                ← JSON with best streamUrl (+ fullRetrieveUrl when set)
 GET  /audio/{videoId}         ← longer YouTube audio via edge relay
-GET  /search?q=&bots=1        ← catalog first; Telegram bots only when bots=1 and weak/empty
+GET  /search?q=               ← catalog first; Telegram bots auto when Rayven set (bots=0 to disable)
 GET|POST /full?id=            ← start full-audio job on Rayven (requires RAYVEN_BASE_URL)
 GET  /lyrics?title=&artist=
 GET  /proxy?url=

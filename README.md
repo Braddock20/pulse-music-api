@@ -1,3 +1,5 @@
+**Client / agent integration:** see [INTEGRATION.md](./INTEGRATION.md) — works for any app, not only the test UI.
+
 # Pulse Music API v1.2
 
 Fast multi-source music API on Cloudflare Workers.
